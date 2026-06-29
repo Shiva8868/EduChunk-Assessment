@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Editor Engine</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 10px;
+            background: #ffffff;
+            font-family: sans-serif;
+            display: flex;
+            flex-direction: column;
+            height: calc(100vh - 20px);
+            box-sizing: border-box;
+            transition: background-color 0.2s ease;
+        }
+        /* Flash effect when a sync event fires */
+        body.sync-flash {
+            background-color: #f0fdf4; 
+        }
+        .toolbar {
+            display: flex;
+            gap: 5px;
+            padding-bottom: 8px;
+            border-bottom: 1px solid #e2e8f0;
+            margin-bottom: 10px;
+            align-items: center;
+        }
+        .btn {
+            background: #f1f5f9;
+            border: 1px solid #cbd5e1;
+            padding: 5px 10px;
+            font-size: 13px;
+            font-weight: bold;
+            cursor: pointer;
+            border-radius: 4px;
+            color: #334155;
+            user-select: none;
+        }
+        .btn:hover {
+            background: #e2e8f0;
+        }
+        .btn.active {
+            background: #0ea5e9;
+            color: white;
+            border-color: #0284c7;
+        }
+        .editor {
+            flex: 1;
+            border: 1px solid #e2e8f0;
+            border-radius: 4px;
+            padding: 10px;
+            outline: none;
+            overflow-y: auto;
+            font-size: 14px;
+            line-height: 1.5;
+            color: #334155;
+        }
+        .sync-badge {
+            margin-left: auto;
+            font-size: 11px;
+            background: #e2e8f0;
+            color: #64748b;
+            padding: 2px 6px;
+            border-radius: 10px;
+            opacity: 0;
+            transition: opacity 0.3s ease;
+        }
+        .sync-badge.visible {
+            opacity: 1;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="toolbar">
+        <button class="btn" id="boldBtn" title="Bold">B</button>
+        <button class="btn" id="italicBtn" title="Italic">I</button>
+        <button class="btn" id="strikeBtn" title="Strikethrough">S</button>
+        <div class="sync-badge" id="syncBadge">Synced ✓</div>
+    </div>
+
+    <div class="editor" id="editor" contenteditable="true"><p>Start typing or formatting text here...</p></div>
+
+    <script>
+        const editor = document.getElementById('editor');
+        const syncBadge = document.getElementById('syncBadge');
+        
+        const buttons = {
+            bold: document.getElementById('boldBtn'),
+            italic: document.getElementById('italicBtn'),
+            strikeThrough: document.getElementById('strikeBtn')
+        };
+
+        // Flag tracking to eliminate infinite bounce-back loops
+        let isProcessingIncomingSync = false;
+
+        // Dispatches structural variations to the main Broker window
+        function emitState(actionName) {
+            if (isProcessingIncomingSync) return;
+
+            window.parent.postMessage({
+                type: 'FORMAT_SYNC',
+                action: actionName,
+                html: editor.innerHTML
+            }, '*');
+        }
+
+        // Exec Command Format Action handling
+        function format(command) {
+            document.execCommand(command, false, null);
+            editor.focus();
+            updateToolbarState();
+            emitState(command);
+        }
+
+        buttons.bold.addEventListener('click', () => format('bold'));
+        buttons.italic.addEventListener('click', () => format('italic'));
+        buttons.strikeThrough.addEventListener('click', () => format('strikeThrough'));
+
+        // Core Real-Time Typing Text Input Sync
+        editor.addEventListener('input', () => {
+            emitState('TEXT_INPUT');
+        });
+
+        // Nice-to-Have: Dynamic Contextual Toolbar Activation states
+        function updateToolbarState() {
+            buttons.bold.classList.toggle('active', document.queryCommandState('bold'));
+            buttons.italic.classList.toggle('active', document.queryCommandState('italic'));
+            buttons.strikeThrough.classList.toggle('active', document.queryCommandState('strikeThrough'));
+        }
+
+        ['keyup', 'mouseup', 'click'].forEach(event => {
+            editor.addEventListener(event, updateToolbarState);
+        });
+
+        // Inbound PostMessage Processing Channel 
+        window.addEventListener('message', (event) => {
+            const payload = event.data;
+            if (!payload || payload.type !== 'FORMAT_SYNC') return;
+
+            // Break infinite echoing cycles cleanly via conditional assertions
+            if (editor.innerHTML === payload.html) return;
+
+            isProcessingIncomingSync = true;
+            
+            // Text selection boundary tracking for stability during live synchronization
+            const savedSelection = saveSelection(editor);
+
+            // Mutation Injection
+            editor.innerHTML = payload.html;
+
+            // Restoration of user pointer position post-render
+            if (savedSelection) {
+                restoreSelection(editor, savedSelection);
+            }
+
+            updateToolbarState();
+            triggerVisualIndicators();
+
+            isProcessingIncomingSync = false;
+        });
+
+        // Nice-To-Have: Clean Visual Feedback UI Flash & Badge indicators
+        function triggerVisualIndicators() {
+            document.body.classList.add('sync-flash');
+            syncBadge.classList.add('visible');
+            
+            setTimeout(() => {
+                document.body.classList.remove('sync-flash');
+            }, 250);
+
+            setTimeout(() => {
+                syncBadge.classList.remove('visible');
+            }, 1000);
+        }
+
+        // Native text selection preservation implementation
+        function saveSelection(containerEl) {
+            const sel = window.getSelection();
+            if (sel.rangeCount > 0) {
+                const range = sel.getRangeAt(0);
+                const preSelectionRange = range.cloneRange();
+                preSelectionRange.selectNodeContents(containerEl);
+                preSelectionRange.setEnd(range.startContainer, range.startOffset);
+                const start = preSelectionRange.toString().length;
+
+                return {
+                    start: start,
+                    end: start + range.toString().length
+                };
+            }
+            return null;
+        }
+
+        function restoreSelection(containerEl, savedSel) {
+            let charIndex = 0;
+            const range = document.createRange();
+            range.setStart(containerEl, 0);
+            range.collapse(true);
+            const nodeStack = [containerEl];
+            let node;
+            let foundStart = false;
+            let stop = false;
+
+            while (!stop && (node = nodeStack.pop())) {
+                if (node.nodeType === 3) {
+                    const nextCharIndex = charIndex + node.length;
+                    if (!foundStart && savedSel.start >= charIndex && savedSel.start <= nextCharIndex) {
+                        range.setStart(node, savedSel.start - charIndex);
+                        foundStart = true;
+                    }
+                    if (foundStart && savedSel.end >= charIndex && savedSel.end <= nextCharIndex) {
+                        range.setEnd(node, savedSel.end - charIndex);
+                        stop = true;
+                    }
+                    charIndex = nextCharIndex;
+                } else {
+                    let i = node.childNodes.length;
+                    while (i--) {
+                        nodeStack.push(node.childNodes[i]);
+                    }
+                }
+            }
+
+            const sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+        }
+    </script>
+</body>
+</html>
